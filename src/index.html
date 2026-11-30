@@ -147,6 +147,7 @@ function draw() {
   vctx.rotate(S.rot * Math.PI / 180);
   vctx.drawImage(buf, cl, ct, sw, sh, -sw / 2, -sh / 2, sw, sh);
   vctx.restore();
+  drawCue(cw, ch, cl, ct, sw, sh);
   const done = performance.now();
   for (const r of unpainted) { r.paint_ms = +(done - r.recv).toFixed(1); r.draw_ms = +(done - t).toFixed(2); }
   unpainted = [];
@@ -326,7 +327,71 @@ addEventListener('keydown', e => {
   if (e.key === 'h') { forced = forced === 'hidden' ? null : 'hidden'; document.body.classList.toggle('idle', forced === 'hidden'); }
 });
 
-raw.fill(0xffffff); syncPanel(); recolorAll(); wake(); connect();
+// ---------- Claude cues ----------
+// The tablet reports an eraser-drawn box as a cue (GET /events); the agent
+// posts its progress to /status, relayed here. Shown only in the viewer,
+// never as ink.
+const CLAUDE = '#7c5cff';
+const CUE_TEXT = { waiting: 'Claude…', thinking: 'Claude is thinking', drawing: 'Claude is drawing…',
+                   done: 'Done', noagent: 'No Claude agent running' };
+const CUE_LIFE = { waiting: 6000, done: 1500, noagent: 4000, error: 8000 };  // then fade/advance
+let cue = null, cueTimer = null;
+function cueTick() {
+  if (cue) {
+    const age = performance.now() - cue.since, life = CUE_LIFE[cue.state];
+    if (life && age > life) {
+      if (cue.state === 'waiting') { cue.state = 'noagent'; cue.since = performance.now(); }
+      else cue = null;
+    }
+  }
+  schedule();
+  clearTimeout(cueTimer);
+  if (cue) cueTimer = setTimeout(cueTick, 60);
+}
+function connectEvents() {
+  const es = new EventSource('/events');
+  es.onmessage = e => {
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.k === 'cue') cue = { id: m.id, box: m.box, state: 'waiting', text: '', since: performance.now() };
+    else if (m.k === 'status' && cue && (m.body.cue == null || m.body.cue === cue.id))
+      Object.assign(cue, { state: m.body.state || cue.state, text: m.body.text || '', since: performance.now() });
+    cueTick();
+  };
+}
+function drawCue(cw, ch, cl, ct, sw, sh) {
+  if (!cue) return;
+  const a = S.rot * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+  const map = (x, y) => { const dx = x - cl - sw / 2, dy = y - ct - sh / 2;
+                          return [cw / 2 + dx * cos - dy * sin, ch / 2 + dx * sin + dy * cos]; };
+  const [bx, by, bw, bh] = cue.box;
+  const pts = [map(bx, by), map(bx + bw, by), map(bx, by + bh), map(bx + bw, by + bh)];
+  const x0 = Math.min(...pts.map(p => p[0])), x1 = Math.max(...pts.map(p => p[0]));
+  const y0 = Math.min(...pts.map(p => p[1])), y1 = Math.max(...pts.map(p => p[1]));
+  const now = performance.now(), age = now - cue.since, life = CUE_LIFE[cue.state];
+  const fading = cue.state !== 'waiting' && life;
+  const alpha = fading ? Math.max(0, Math.min(1, (life - age) / 600)) : 1;
+  const u = Math.max(cw, ch) / 1000;  // ~1 px at 1000-px canvas
+  vctx.save();
+  vctx.globalAlpha = alpha;
+  vctx.strokeStyle = CLAUDE; vctx.lineWidth = 3 * u;
+  vctx.setLineDash([14 * u, 9 * u]); vctx.lineDashOffset = -now / 25;
+  vctx.beginPath(); vctx.roundRect(x0, y0, x1 - x0, y1 - y0, 10 * u); vctx.stroke();
+  let label = cue.state === 'error' ? 'Claude: ' + (cue.text || 'something went wrong') : CUE_TEXT[cue.state] || cue.state;
+  if (cue.state === 'thinking') label += '.'.repeat(1 + Math.floor(now / 400) % 3);
+  else if (cue.text && cue.state !== 'error') label += ' · ' + cue.text;
+  const fs = 15 * u, pad = 7 * u;
+  vctx.font = `600 ${fs}px -apple-system, system-ui, sans-serif`;
+  const tw = vctx.measureText(cue.state === 'thinking' ? CUE_TEXT.thinking + '...' : label).width;
+  const lh = fs + 2 * pad, ly = y0 - lh - 6 * u >= 0 ? y0 - lh - 6 * u : y0 + 6 * u;
+  vctx.setLineDash([]);
+  vctx.fillStyle = CLAUDE;
+  vctx.beginPath(); vctx.roundRect(x0, ly, tw + 2 * pad, lh, lh / 2); vctx.fill();
+  vctx.fillStyle = '#fff'; vctx.textBaseline = 'middle';
+  vctx.fillText(label, x0 + pad, ly + lh / 2);
+  vctx.restore();
+}
+
+raw.fill(0xffffff); syncPanel(); recolorAll(); wake(); connect(); connectEvents();
 </script>
 </body>
 </html>

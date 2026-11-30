@@ -47,6 +47,7 @@ Plug in the tablet (developer mode, `remarkable` ssh alias pointing at
 ./run sync -o ~/cse11/notes CSE11-Lectures   # keep PDFs of a folder current while plugged in
 ./run sync                        # running? recent log
 ./run sync stop
+./run fill                        # sweep a box with the eraser end; Claude fills it in
 ```
 
 `./run put` uses the tablet's USB web interface (`POST /upload`, the
@@ -135,6 +136,25 @@ don't carry over. The page reaches native code through
 `window.webkit.messageHandlers.rmlive` (fullscreen so far); in a browser
 that's absent and it uses web APIs. macOS asks for Local Network permission
 on the app's first launch, and again after a rebuild.
+
+### Claude fill-in (`./run fill`)
+
+Sweep a closed box with the eraser end of the pen (over blank space: the
+eraser still erases what it crosses). The streamer spots it on the pen's
+input device and sends a cue on `GET /events`; the viewer outlines the box
+with a "Claude is thinking" label (never ink). `tools/fill.py` grabs the
+frame (`GET /frame`), runs `claude -p` with `tools/fill-prompt.md` and two
+PNGs of the page, lays out the JSON answer (text in rmpen's single-stroke
+font, rects, arrows, raw polylines), checks that the box is still as it was,
+and draws it with `rmpen draw` as real ink in the selected pen. Progress
+goes to the viewer via `POST /status`. If Claude times out (22 s) or answers
+garbage, it writes "IDK, Joe". Bringing the real pen near the screen stops
+the drawing.
+
+`claude -p` runs in `~/.rmlive/fill` (`RMLIVE_FILL_DIR`): put a CLAUDE.md
+there with notes for the day, lecture code, and so on. Each cue's images and
+Claude's raw answer are kept under `cues/` there. Needs the `claude` CLI on
+PATH (or `RMLIVE_CLAUDE`); `RMLIVE_FILL_MODEL` picks the model.
 
 ## How it works
 

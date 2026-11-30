@@ -10,12 +10,15 @@
 //!   pen draw                    stdin strokes, one per line: "x,y x,y ..." in screen px
 //!   pen text [opts] X Y TEXT    handwrite TEXT, cap top-left at screen px (X, Y)
 //!   pen svg  [opts] X Y TEXT    same layout as an SVG of the screen, on stdout (no device)
+//!   pen layout [opts] X Y TEXT  same layout as `draw` input lines, on stdout (no device)
 //!
 //! text/svg options: --size PX (cap height, default 40), --rot 0|90|180|270
 //! (direction the text runs, clockwise from left-to-right). `\n` in TEXT
 //! starts a new line.
 //!
 //! Screen px are the portrait frame rmlive streams (1620×2160, origin top-left).
+//! Drawing stops if the real pen comes near the screen: it reports tilt
+//! constantly, which injected events never do. Exit status 3 then.
 //! Every writing command ends with pen-up (touch off, tool off, SYN), also on
 //! Ctrl-C and on bad input, so a broken script can't leave the pen "down".
 
@@ -35,6 +38,8 @@ const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
 const ABS_PRESSURE: u16 = 0x18;
 const ABS_DISTANCE: u16 = 0x19;
+const ABS_TILT_X: u16 = 0x1a;
+const ABS_TILT_Y: u16 = 0x1b;
 const BTN_TOOL_PEN: u16 = 0x140;
 const BTN_TOUCH: u16 = 0x14a;
 
@@ -70,6 +75,12 @@ fn main() {
         Some("draw") => read_strokes().and_then(|s| with_pen(|pen| pen.strokes(&s))),
         Some("text") => text_strokes(&args[1..]).and_then(|s| with_pen(|pen| pen.strokes(&s))),
         Some("svg") => text_strokes(&args[1..]).map(|s| print!("{}", svg(&s))),
+        Some("layout") => text_strokes(&args[1..]).map(|s| {
+            for st in s {
+                let pts: Vec<String> = st.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+                println!("{}", pts.join(" "));
+            }
+        }),
         _ => {
             eprintln!("usage: pen info | record [secs] | play | draw | text|svg [--size PX] [--rot DEG] X Y TEXT");
             std::process::exit(2);
@@ -77,7 +88,7 @@ fn main() {
     };
     if let Err(e) = r {
         eprintln!("pen: {e}");
-        std::process::exit(1);
+        std::process::exit(if e.kind() == io::ErrorKind::ResourceBusy { 3 } else { 1 });
     }
 }
 
@@ -155,9 +166,22 @@ impl Pen {
         self.emit(EV_SYN, 0, 0)
     }
 
-    fn check_stop(&self) -> io::Result<()> {
+    fn check_stop(&mut self) -> io::Result<()> {
         if STOP.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        // Drain what the device reported since; the fd is non-blocking.
+        let mut ev = [0u8; 24 * 64];
+        while let Ok(n) = self.f.read(&mut ev) {
+            if n == 0 {
+                break;
+            }
+            for e in ev[..n].chunks_exact(24) {
+                let (ty, code) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]));
+                if ty == EV_ABS && (code == ABS_TILT_X || code == ABS_TILT_Y) {
+                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, "real pen near the screen"));
+                }
+            }
         }
         Ok(())
     }
@@ -240,10 +264,23 @@ impl Pen {
 fn ink_samples(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let seg = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
     let total: f32 = pts.windows(2).map(|w| seg(w[0], w[1])).sum();
+    // Sharp corners need slowing down too, or xochitl rounds and skews them
+    // (a small rect came out as a parallelogram). Arc positions of vertices
+    // where the direction turns by more than ~40°:
+    let mut corners = Vec::new();
+    let mut at = 0.0;
+    for w in pts.windows(3) {
+        at += seg(w[0], w[1]);
+        let (a, b) = ((w[1].0 - w[0].0, w[1].1 - w[0].1), (w[2].0 - w[1].0, w[2].1 - w[1].1));
+        let (la, lb) = ((a.0 * a.0 + a.1 * a.1).sqrt(), (b.0 * b.0 + b.1 * b.1).sqrt());
+        if la > 0.0 && lb > 0.0 && (a.0 * b.0 + a.1 * b.1) / (la * lb) < 0.77 {
+            corners.push(at);
+        }
+    }
     let mut out = vec![pts[0]; SETTLE_SAMPLES];
     let (mut s, mut i, mut base) = (0.0f32, 0usize, 0.0f32); // arc length, segment, length before it
     while s < total {
-        let edge = s.min(total - s);
+        let edge = corners.iter().fold(s.min(total - s), |m, &c| m.min((s - c).abs()));
         s = (s + MAX_STEP * (edge / EASE_LEN).clamp(0.15, 1.0)).min(total);
         while i + 1 < pts.len() - 1 && base + seg(pts[i], pts[i + 1]) < s {
             base += seg(pts[i], pts[i + 1]);
@@ -266,7 +303,8 @@ fn with_pen(f: impl FnOnce(&mut Pen) -> io::Result<()>) -> io::Result<()> {
         libc::signal(libc::SIGTERM, h);
         libc::signal(libc::SIGHUP, h);
     }
-    let file = OpenOptions::new().read(true).write(true).open(DEV)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(DEV)?;
     let (_, max_x) = abs_range(&file, ABS_X)?;
     let (_, max_y) = abs_range(&file, ABS_Y)?;
     let mut pen = Pen { f: file, max_x: max_x as f32, max_y: max_y as f32 };
@@ -277,7 +315,10 @@ fn with_pen(f: impl FnOnce(&mut Pen) -> io::Result<()>) -> io::Result<()> {
 
 fn play_lines(pen: &mut Pen) -> io::Result<()> {
     for (n, line) in io::stdin().lock().lines().enumerate() {
-        pen.check_stop()?;
+        // only Ctrl-C here: a replayed recording carries tilt of its own
+        if STOP.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
         let line = line?;
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

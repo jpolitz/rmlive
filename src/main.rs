@@ -96,26 +96,143 @@ fn us(d: Duration) -> u128 {
 static PEN_EVENTS: AtomicU32 = AtomicU32::new(0);
 static PEN_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Watch the marker digitizer (no grab, so xochitl still gets everything).
+/// Watch the marker digitizer (no grab, so xochitl still gets everything):
+/// pen-down timing for profiling, and eraser-box cues for the agent.
 fn pen_loop() {
+    const EV_SYN: u16 = 0;
     const EV_KEY: u16 = 1;
     const EV_ABS: u16 = 3;
-    const BTN_TOUCH: u16 = 330;
+    const BTN_TOOL_RUBBER: u16 = 0x141;
+    const BTN_TOUCH: u16 = 0x14a;
     let Ok(mut f) = File::open("/dev/input/event2") else {
         eprintln!("pen: can't open /dev/input/event2");
         return;
     };
+    let max = (abs_max(&f, 0).unwrap_or(11180) as f32, abs_max(&f, 1).unwrap_or(15340) as f32);
+    let (mut x, mut y, mut rubber, mut touch) = (0i32, 0i32, false, false);
+    let mut stroke: Vec<(f32, f32)> = Vec::new();
+    let mut t0 = Instant::now();
+    let mut cues = 0u32;
     // struct input_event on aarch64: timeval (16) + type u16 + code u16 + value i32
     let mut ev = [0u8; 24];
     while f.read_exact(&mut ev).is_ok() {
         let ty = u16::from_le_bytes([ev[16], ev[17]]);
         let code = u16::from_le_bytes([ev[18], ev[19]]);
         let value = i32::from_le_bytes(ev[20..24].try_into().unwrap());
-        if ty == EV_ABS {
-            PEN_EVENTS.fetch_add(1, Ordering::Relaxed);
-        } else if ty == EV_KEY && code == BTN_TOUCH {
-            PEN_DOWN.store(value != 0, Ordering::Relaxed);
-            prof(format!("{{\"k\":\"pen\",\"ms\":{},\"down\":{}}}", now_ms(), value != 0));
+        match (ty, code) {
+            (EV_ABS, _) => {
+                PEN_EVENTS.fetch_add(1, Ordering::Relaxed);
+                match code {
+                    0 => x = value,
+                    1 => y = value,
+                    _ => {}
+                }
+            }
+            (EV_KEY, BTN_TOOL_RUBBER) => rubber = value != 0,
+            (EV_KEY, BTN_TOUCH) => {
+                touch = value != 0;
+                PEN_DOWN.store(touch, Ordering::Relaxed);
+                prof(format!("{{\"k\":\"pen\",\"ms\":{},\"down\":{}}}", now_ms(), touch));
+                if touch {
+                    stroke.clear();
+                    t0 = Instant::now();
+                } else if rubber {
+                    if let Some([bx, by, bw, bh]) = eraser_box(&stroke, t0.elapsed()) {
+                        cues += 1;
+                        eprintln!("cue {cues}: eraser box {bx},{by} {bw}x{bh}");
+                        publish(format!(
+                            "{{\"k\":\"cue\",\"id\":{cues},\"ms\":{},\"box\":[{bx},{by},{bw},{bh}]}}",
+                            now_ms()
+                        ));
+                    }
+                }
+            }
+            (EV_SYN, _) if touch && rubber => {
+                stroke.push((x as f32 / max.0 * VIS_W as f32, y as f32 / max.1 * H as f32));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// EVIOCGABS max of an input axis.
+fn abs_max(f: &File, abs: u64) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut ai = [0i32; 6]; // value min max fuzz flat res
+    let req = 0x8018_4540u64 + abs; // _IOR('E', 0x40 + abs, struct input_absinfo)
+    (unsafe { libc::ioctl(f.as_raw_fd(), req as _, ai.as_mut_ptr()) } == 0).then_some(ai[2])
+}
+
+/// The cue for "Claude, fill this in": one eraser stroke that closes on
+/// itself around a sizeable area (in frame px). Joe's sweeps (Nov 2026):
+/// 1.0-1.3 s, ends within 3-15% of the box size, path ~0.9x the bbox
+/// perimeter (rounded corners). Scrubbing ink out goes back and forth
+/// and doesn't close, so it fails the gap or the path-length test.
+fn eraser_box(pts: &[(f32, f32)], dur: Duration) -> Option<[u32; 4]> {
+    if pts.len() < 20 || dur < Duration::from_millis(300) || dur > Duration::from_secs(5) {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+    let gap = dist(pts[0], pts[pts.len() - 1]);
+    let len: f32 = pts.windows(2).map(|p| dist(p[0], p[1])).sum();
+    let ratio = len / (2.0 * (w + h));
+    let ok = w >= 80.0 && h >= 80.0 && gap <= 0.25 * w.max(h) && (0.7..=1.4).contains(&ratio);
+    prof(format!(
+        "{{\"k\":\"eraser\",\"ms\":{},\"w\":{w:.0},\"h\":{h:.0},\"gap\":{gap:.0},\"ratio\":{ratio:.2},\"cue\":{ok}}}",
+        now_ms()
+    ));
+    ok.then(|| [x0 as u32, y0 as u32, w as u32, h as u32])
+}
+
+// ---------- events for the agent and viewers ----------
+
+/// Recent agent-facing events (eraser-box cues, agent status) as JSON,
+/// fanned out to GET /events subscribers as server-sent events.
+struct Events {
+    log: Vec<(u64, String)>,
+    next: u64,
+}
+static EVENTS: Mutex<Events> = Mutex::new(Events { log: Vec::new(), next: 1 });
+static EVENTS_CV: Condvar = Condvar::new();
+
+fn publish(json: String) {
+    let mut e = EVENTS.lock().unwrap();
+    let id = e.next;
+    e.next += 1;
+    e.log.push((id, json));
+    if e.log.len() > 64 {
+        e.log.remove(0);
+    }
+    EVENTS_CV.notify_all();
+}
+
+/// Server-sent events from now on (no replay: a stale cue would mislead).
+fn events_to(out: &mut TcpStream) -> io::Result<()> {
+    out.set_nodelay(true)?;
+    out.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+          Transfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut seen = EVENTS.lock().unwrap().next - 1;
+    write_chunk(out, b": hello\n\n")?;
+    loop {
+        let batch: Vec<String> = {
+            let e = EVENTS.lock().unwrap();
+            let (e, _) = EVENTS_CV.wait_timeout_while(e, Duration::from_secs(15), |e| e.next - 1 <= seen).unwrap();
+            let b = e.log.iter().filter(|(id, _)| *id > seen).map(|(_, j)| format!("data: {j}\n\n")).collect();
+            seen = e.next - 1;
+            b
+        };
+        if batch.is_empty() {
+            write_chunk(out, b": ping\n\n")?; // keepalive; also notices a closed viewer
+        }
+        for m in batch {
+            write_chunk(out, m.as_bytes())?;
         }
     }
 }
@@ -133,8 +250,8 @@ fn main() {
         let f = File::create("/tmp/rmlive-prof.jsonl").expect("prof file");
         PROF.set(Mutex::new(BufWriter::new(f))).ok();
         let _ = File::create("/tmp/rmlive-client.jsonl");
-        thread::spawn(pen_loop);
     }
+    thread::spawn(pen_loop);
     let hub = Arc::new(Mutex::new(Hub::default()));
 
     let h = hub.clone();
@@ -594,6 +711,39 @@ fn handle(stream: TcpStream, hub: Arc<Mutex<Hub>>) -> io::Result<()> {
                   Transfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             )?;
             stream_to(&mut out, &hub)
+        }
+        ("GET", "/events") => events_to(&mut out),
+        // Newest frame as raw RGB, 1620x2160, rows top to bottom (for the agent).
+        ("GET", "/frame") => {
+            let Some(frame) = hub.lock().unwrap().latest.clone() else {
+                return out.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            };
+            let mut rgb = Vec::with_capacity(VIS_W * H * 3);
+            for row in frame.chunks_exact(STRIDE * 4) {
+                for px in row[..VIS_W * 4].chunks_exact(4) {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]); // BGRA -> RGB
+                }
+            }
+            write!(
+                out,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+                 X-Width: {VIS_W}\r\nX-Height: {H}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                rgb.len()
+            )?;
+            out.write_all(&rgb)
+        }
+        // The agent reports progress on a cue, e.g. {"cue":3,"state":"thinking"};
+        // relayed to viewers as {"k":"status","body":...}.
+        ("POST", "/status") => {
+            let mut body = vec![0u8; content_length.min(4096)];
+            reader.read_exact(&mut body)?;
+            match String::from_utf8(body) {
+                Ok(b) if b.trim().starts_with('{') && !b.trim().contains('\n') => {
+                    publish(format!("{{\"k\":\"status\",\"body\":{}}}", b.trim()));
+                    out.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                }
+                _ => out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            }
         }
         ("POST", "/clientstats") => {
             let mut body = vec![0u8; content_length.min(1 << 20)];

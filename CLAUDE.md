@@ -27,6 +27,9 @@ Give Joe a short usage reminder before anything else:
   already running) keeps PDFs of FOLDER's documents current on the Mac
   while plugged in, so they're there after a hurried unplug. `./run sync`
   shows status, `./run sync stop` stops it. Never uploads anywhere.
+- `./run fill` (foreground, streamer must be running): sweep a box with the
+  pen's eraser end and Claude draws a fill-in there as ink. Day notes go in
+  `~/.rmlive/fill/CLAUDE.md`.
 
 Then check whether the tablet is reachable (`./run status`) and say so. Keep
 it brief and let Joe drive.
@@ -113,7 +116,14 @@ byte-wise memcmp, then memory bandwidth). Budget: the streamer is capped at
   and ramps pressure (~4–5 chars/s at 45 px). Real-pen sequence:
   TOOL_PEN(320)=1 on proximity, TOUCH(330)=1 + PRESSURE(24) ~100–930 while
   drawing, ~550 Hz; DISTANCE(25) is *high* (~23000) near/at contact; tilt
-  26/27 ±9000. Next: cue detection, agent loop, speed tuning.
+  26/27 ±9000. rmpen also slows at sharp corners (else rects skew) and
+  stops (exit 3) when it reads tilt: injected events never carry tilt, the
+  real pen always does, so that means Joe's pen is near.
+- Eraser-box cue + `./run fill` agent: see README "Claude fill-in".
+  Joe's calls (Nov 2026): the box is a hint, Claude may draw anywhere
+  (`"page": true` items); ~30 s total is a firm cap on the magic; `claude
+  -p` is the agent, its cwd can carry day notes. Java isn't installed on
+  the Mac, so Claude predicts Java output rather than running it.
 - Raspberry Pi as a laptop-free HDMI box running the viewer.
 - Reading only around the pen while drawing, to cut latency further.
 - Highlighters / other pen colors haven't been seen live yet; semi-transparent

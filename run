@@ -21,6 +21,8 @@
 #                                          in the background, keep PDFs of FOLDER's documents
 #                                          current in DIR/FOLDER/ (default: current dir)
 #   ./run sync [stop]                      sync running? recent log / stop it
+#   ./run fill [--once]                    eraser-box an area, Claude fills it in (foreground;
+#                                          needs the streamer running and the claude CLI)
 set -euo pipefail
 CALLER_PWD=$PWD
 cd "$(dirname "$0")"
@@ -178,6 +180,18 @@ case "$cmd" in
     ;;
   app)
     open_viewer
+    ;;
+  fill)
+    check_tablet
+    host=$(rustc -vV | awk '/^host/{print $2}')
+    cargo build --release --quiet --bin pen
+    cargo build --release --quiet --bin pen --target "$host"
+    pen=target/aarch64-unknown-linux-musl/release/pen
+    if [[ $(shasum -a 256 "$pen" | cut -d' ' -f1) != $(ssh_rm "sha256sum /home/root/rmpen 2>/dev/null | cut -d' ' -f1" || true) ]]; then
+      scp -q -o LogLevel=ERROR "$pen" "$HOST:/home/root/rmpen.new" && ssh_rm "chmod +x /home/root/rmpen.new && mv /home/root/rmpen.new /home/root/rmpen"
+    fi
+    curl -s -m 2 -o /dev/null "$URL" || { echo "streamer isn't running; ./run first" >&2; exit 1; }
+    RMLIVE_PEN_HOST="$REPO/target/$host/release/pen" exec python3 -I -u "$REPO/tools/fill.py" "$@"
     ;;
   stop)
     sync_stop
