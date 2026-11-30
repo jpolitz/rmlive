@@ -21,8 +21,9 @@
 #                                          in the background, keep PDFs of FOLDER's documents
 #                                          current in DIR/FOLDER/ (default: current dir)
 #   ./run sync [stop]                      sync running? recent log / stop it
-#   ./run fill [--once]                    eraser-box an area, Claude fills it in (foreground;
-#                                          needs the streamer running and the claude CLI)
+#   ./run fill [--oneshot [--once]]        eraser-box an area, Claude fills it in: a Claude Code
+#                                          session in this terminal (watch it, type to it);
+#                                          --oneshot: claude -p per cue. Needs the streamer.
 set -euo pipefail
 CALLER_PWD=$PWD
 cd "$(dirname "$0")"

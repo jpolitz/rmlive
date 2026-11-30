@@ -27,9 +27,10 @@ Give Joe a short usage reminder before anything else:
   already running) keeps PDFs of FOLDER's documents current on the Mac
   while plugged in, so they're there after a hurried unplug. `./run sync`
   shows status, `./run sync stop` stops it. Never uploads anywhere.
-- `./run fill` (foreground, streamer must be running): sweep a box with the
-  pen's eraser end and Claude draws a fill-in there as ink. Day notes go in
-  `~/.rmlive/fill/CLAUDE.md`.
+- `./run fill` (streamer must be running): a Claude Code session in the
+  terminal; sweep a box with the pen's eraser end and Claude draws a
+  fill-in there as ink. Type to it between cues to steer. `--oneshot` for a
+  fresh `claude -p` per cue. Day notes go in `~/.rmlive/fill/CLAUDE.md`.
 
 Then check whether the tablet is reachable (`./run status`) and say so. Keep
 it brief and let Joe drive.
@@ -122,7 +123,10 @@ byte-wise memcmp, then memory bandwidth). Budget: the streamer is capped at
 - Eraser-box cue + `./run fill` agent: see README "Claude fill-in".
   Joe's calls (Nov 2026): the box is a hint, Claude may draw anywhere
   (`"page": true` items); ~30 s total is a firm cap on the magic; `claude
-  -p` is the agent, its cwd can carry day notes. Java isn't installed on
+  -p` was the first agent; Joe then wanted a long-running session he can
+  watch, so the default is interactive Claude Code on a pty relayed by
+  fill.py (no tmux or Homebrew on this Mac), cues pasted in, answers
+  handed back via answer.json. Its cwd can carry day notes. Java isn't installed on
   the Mac, so Claude predicts Java output rather than running it.
 - Raspberry Pi as a laptop-free HDMI box running the viewer.
 - Reading only around the pen while drawing, to cut latency further.

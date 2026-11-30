@@ -2,22 +2,29 @@
 """rmlive fill: when Joe sweeps a box with the eraser end, ask Claude what
 goes there and draw it as real ink.
 
-    fill.py [--once]
+    fill.py            Claude Code runs in this terminal, one session for the
+                       whole run; you can watch it and type to it between cues
+    fill.py --oneshot  a fresh `claude -p` per cue instead (log on stdout)
 
 Listens to the streamer's GET /events. On a cue it posts progress to
 POST /status (the viewer shows it next to the box), saves the page as PNGs,
-runs `claude -p` with tools/fill-prompt.md, lays the answer out (text via
-the Mac build of rmpen), checks that the box area hasn't changed in the
-meantime, and draws with `rmpen draw` on the tablet.
+sends Claude a one-line cue message (system prompt: tools/fill-prompt.md),
+waits for the answer JSON Claude writes to the cue's answer.json, lays it out
+(text via the Mac build of rmpen), checks that the box area hasn't changed in
+the meantime, and draws with `rmpen draw` on the tablet.
+
+In session mode Claude Code runs on a pseudo-terminal that this script
+relays to your terminal (no tmux on this Mac); cue messages are pasted into
+it as if typed. The fill log goes to fill.log in the working directory.
 
 Environment:
   RMLIVE_CLAUDE       claude command (default: claude)
   RMLIVE_FILL_MODEL   passed as --model if set
-  RMLIVE_FILL_DIR     working directory for claude -p (default ~/.rmlive/fill).
+  RMLIVE_FILL_DIR     Claude's working directory (default ~/.rmlive/fill).
                       Claude Code reads a CLAUDE.md there: notes for the day,
                       lecture code, etc. Each cue's images and answer are
                       kept in its cues/ subdirectory.
-  RMLIVE_FILL_TIMEOUT seconds to wait for Claude (default 22)
+  RMLIVE_FILL_TIMEOUT seconds to wait for Claude's answer (default 22)
 
 HTTP goes through curl (see rmdocs.py for why).
 """
@@ -48,8 +55,16 @@ PROMPT = os.path.join(HERE, "fill-prompt.md")
 CHANGED_FRACTION = 0.004  # of box pixels; more than this and we don't draw
 
 
+LOG = None  # file in session mode, where stdout belongs to Claude's TUI
+
+
 def log(msg):
-    print(time.strftime("%H:%M:%S"), msg, flush=True)
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    if LOG:
+        LOG.write(line + "\n")
+        LOG.flush()
+    else:
+        print(line, flush=True)
 
 
 def status(cue, state, text=""):
@@ -147,14 +162,31 @@ def current_doc():
 
 # ---------- Claude ----------
 
-def ask_claude(cue_dir, ctx):
-    prompt = open(PROMPT).read()
-    for k, v in ctx.items():
-        prompt = prompt.replace("{" + k + "}", str(v))
-    cmd = [CLAUDE, "-p", prompt, "--output-format", "json",
-           "--allowedTools", "Read", "Bash(python3:*)", "Bash(java:*)", "Bash(javac:*)", "Bash(jshell:*)"]
-    if MODEL:
-        cmd += ["--model", MODEL]
+def claude_args():
+    a = ["--append-system-prompt-file", PROMPT, "--permission-mode", "acceptEdits",
+         "--allowedTools", "Read", "Bash(python3:*)", "Bash(java:*)", "Bash(javac:*)", "Bash(jshell:*)"]
+    return a + (["--model", MODEL] if MODEL else [])
+
+
+def cue_message(cid, doc, box, page_png, zoom_png, zoom_origin, answer):
+    bx, by, bw, bh = box
+    return (f"Cue {cid} ({time.strftime('%H:%M')}): Joe swept a box. Document: {doc}. "
+            f"Box at page px x={bx}, y={by}, {bw}x{bh}. Page image: {page_png} . "
+            f"Zoom image: {zoom_png} (its top-left is page px {zoom_origin}). "
+            f"Write your answer JSON to {answer} .")
+
+
+def read_answer(path):
+    try:
+        with open(path) as f:
+            a = json.load(f)
+    except (OSError, ValueError):  # not there yet, or mid-write
+        return None
+    return a if isinstance(a, dict) and isinstance(a.get("items"), list) else None
+
+
+def ask_oneshot(msg, answer_path, cue_dir):
+    cmd = [CLAUDE, "-p", msg, "--output-format", "json", *claude_args()]
     try:
         r = subprocess.run(cmd, cwd=WORKDIR, capture_output=True, text=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
@@ -164,20 +196,49 @@ def ask_claude(cue_dir, ctx):
         return None, f"no '{CLAUDE}' command"
     with open(os.path.join(cue_dir, "claude.json"), "w") as f:
         f.write(r.stdout + ("\n--- stderr\n" + r.stderr if r.stderr else ""))
+    answer = read_answer(answer_path)
+    if answer:
+        return answer, None
     try:
         out = json.loads(r.stdout)
+        if out.get("is_error"):
+            return None, str(out.get("result", "claude error"))[:80]
     except ValueError:
         return None, (r.stderr.strip() or "claude failed")[:80]
-    if out.get("is_error"):
-        return None, str(out.get("result", "claude error"))[:80]
-    try:
-        text = out["result"]
-        answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
-        if not isinstance(answer.get("items"), list):
-            raise ValueError("no items")
-        return answer, None
-    except Exception as e:
-        return None, f"unreadable answer ({e})"
+    return None, "no answer written"
+
+
+class Session:
+    """Claude Code on a pseudo-terminal, relayed to ours; cues are pasted in."""
+
+    def __init__(self):
+        self.fd = None
+        self.lock = threading.Lock()  # one writer at a time: Joe's keys or a paste
+        self.started = time.time()
+
+    def write(self, data):
+        with self.lock:
+            while data:
+                data = data[os.write(self.fd, data):]
+
+    def ask(self, msg, answer_path, cue_dir):
+        time.sleep(max(0.0, self.started + 4 - time.time()))  # let it boot
+        # bracketed paste, so the TUI takes it as one block; then Enter
+        self.write(b"\x1b[200~" + msg.encode() + b"\x1b[201~")
+        time.sleep(0.2)
+        self.write(b"\r")
+        deadline = time.time() + TIMEOUT
+        while time.time() < deadline:
+            answer = read_answer(answer_path)
+            if answer:
+                return answer, None
+            time.sleep(0.15)
+        self.write(b"\x1b")  # Esc: stop it working on a cue we've given up on
+        return None, "ran out of time"
+
+
+SESSION = Session()
+ASK = SESSION.ask
 
 
 # ---------- layout ----------
@@ -265,8 +326,9 @@ def handle(cue):
     th.join()
     log(f"cue {cid}: box {box} in {doc['path']}")
 
-    answer, err = ask_claude(cue_dir, {"doc": doc["path"], "page_png": page_png, "zoom_png": zoom_png,
-                                       "zoom_origin": f"({zx}, {zy})", "bx": bx, "by": by, "bw": bw, "bh": bh})
+    answer_path = os.path.join(cue_dir, "answer.json")
+    msg = cue_message(cid, doc["path"], box, page_png, zoom_png, f"({zx}, {zy})", answer_path)
+    answer, err = ASK(msg, answer_path, cue_dir)
     if answer is None:
         log(f"cue {cid}: {err}; IDK")
         answer = {"say": err, "items": [{"t": "text", "x": 10, "y": 10, "size": 32, "s": "IDK, Joe"}]}
@@ -300,14 +362,10 @@ def run_cue(cue):
         busy.release()
 
 
-def main(argv):
-    if not os.path.exists(PEN_HOST):
-        sys.exit("RMLIVE_PEN_HOST must point at a Mac build of rmpen; use ./run fill")
-    os.makedirs(WORKDIR, exist_ok=True)
-    log(f"waiting for eraser boxes (claude: {CLAUDE}, workdir {WORKDIR})")
+def listen(once=False):
     while True:
         p = subprocess.Popen(["curl", "-sN", URL + "/events"], stdout=subprocess.PIPE, text=True,
-                             stdin=subprocess.DEVNULL)
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for line in p.stdout:
             if not line.startswith("data: "):
                 continue
@@ -319,12 +377,83 @@ def main(argv):
                 continue
             t = threading.Thread(target=run_cue, args=(ev,))
             t.start()
-            if "--once" in argv:
+            if once:
                 t.join()
                 return
         p.wait()
         log("event stream ended (streamer restarted or cable out?); reconnecting")
         time.sleep(2)
+
+
+def run_session():
+    """Relay Claude Code's TUI between a pty and this terminal; listen for
+    cues in the background. Returns when Claude exits."""
+    import fcntl
+    import pty
+    import select
+    import signal
+    import termios
+    import tty
+
+    size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, size)
+            os.chdir(WORKDIR)
+            os.execvp(CLAUDE, [CLAUDE, "-n", "rmlive fill", *claude_args()])
+        finally:
+            os._exit(127)
+    SESSION.fd = fd
+
+    def winch(*_):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGWINCH, winch)
+    threading.Thread(target=listen, daemon=True).start()
+    old = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        while True:
+            r, _, _ = select.select([0, fd], [], [])
+            if fd in r:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:  # child exited
+                    break
+                if not data:
+                    break
+                while data:
+                    data = data[os.write(1, data):]
+            if 0 in r:
+                data = os.read(0, 4096)
+                if not data:
+                    break
+                SESSION.write(data)
+    finally:
+        termios.tcsetattr(0, termios.TCSAFLUSH, old)
+        os.waitpid(pid, 0)
+
+
+def main(argv):
+    global ASK, LOG
+    if not os.path.exists(PEN_HOST):
+        sys.exit("RMLIVE_PEN_HOST must point at a Mac build of rmpen; use ./run fill")
+    os.makedirs(WORKDIR, exist_ok=True)
+    if "--oneshot" in argv:
+        ASK = ask_oneshot
+        log(f"waiting for eraser boxes (claude -p each time; workdir {WORKDIR})")
+        return listen(once="--once" in argv)
+    log_path = os.path.join(WORKDIR, "fill.log")
+    LOG = open(log_path, "a")
+    log(f"session start (workdir {WORKDIR})")
+    print(f"rmlive fill: Claude session for eraser boxes; fill log: {log_path}\r", flush=True)
+    time.sleep(1)
+    run_session()
+    log("session ended")
 
 
 if __name__ == "__main__":

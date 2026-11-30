@@ -142,19 +142,32 @@ on the app's first launch, and again after a rebuild.
 Sweep a closed box with the eraser end of the pen (over blank space: the
 eraser still erases what it crosses). The streamer spots it on the pen's
 input device and sends a cue on `GET /events`; the viewer outlines the box
-with a "Claude is thinking" label (never ink). `tools/fill.py` grabs the
-frame (`GET /frame`), runs `claude -p` with `tools/fill-prompt.md` and two
-PNGs of the page, lays out the JSON answer (text in rmpen's single-stroke
-font, rects, arrows, raw polylines), checks that the box is still as it was,
-and draws it with `rmpen draw` as real ink in the selected pen. Progress
-goes to the viewer via `POST /status`. If Claude times out (22 s) or answers
-garbage, it writes "IDK, Joe". Bringing the real pen near the screen stops
-the drawing.
+with a "Claude is thinking" label (never ink).
 
-`claude -p` runs in `~/.rmlive/fill` (`RMLIVE_FILL_DIR`): put a CLAUDE.md
-there with notes for the day, lecture code, and so on. Each cue's images and
-Claude's raw answer are kept under `cues/` there. Needs the `claude` CLI on
-PATH (or `RMLIVE_CLAUDE`); `RMLIVE_FILL_MODEL` picks the model.
+`./run fill` runs Claude Code in the terminal, one session for the whole
+run, with `tools/fill-prompt.md` as its appended system prompt. You can
+watch it work and type to it between cues ("today is BSTs"); it remembers
+earlier cues, so "the next step" works. `tools/fill.py` relays the terminal
+through a pseudo-terminal (no tmux here) and, on each cue: waits for
+xochitl's fading eraser trail to clear, grabs the frame (`GET /frame`),
+saves the page and a zoom as PNGs, pastes a one-line cue message into the
+session, and waits for Claude to write `answer.json`. It lays the JSON out
+(text in rmpen's single-stroke font, rects, ellipses, arrows, raw
+polylines; box-local and shrunk to fit, or page px anywhere), skips drawing
+if the box interior changed, and draws with `rmpen draw` as real ink in the
+selected pen. Progress goes to the viewer via `POST /status`. No answer in
+22 s: Esc to Claude, and "IDK, Joe" in ink. Bringing the real pen near the
+screen stops the drawing. Exiting Claude (Ctrl-C twice) ends it; the fill
+log is `fill.log` in the working directory.
+
+`./run fill --oneshot` runs a fresh `claude -p` per cue instead (no memory,
+~5 s slower, log on stdout).
+
+Claude runs in `~/.rmlive/fill` (`RMLIVE_FILL_DIR`): put a CLAUDE.md there
+with notes for the day, lecture code, and so on. The first session there
+asks you to trust the folder. Each cue's images and answer are kept under
+`cues/`. Needs the `claude` CLI on PATH (or `RMLIVE_CLAUDE`);
+`RMLIVE_FILL_MODEL` picks the model.
 
 ## How it works
 
