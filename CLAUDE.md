@@ -98,15 +98,22 @@ byte-wise memcmp, then memory bandwidth). Budget: the streamer is capped at
 - Pen hover dot: `/dev/input/event2` reports position while hovering.
   Mapping (measured Nov 2026): ABS_X 0–11180 → portrait page x, ABS_Y
   0–15340 → page y, origin top-left, linear (~6.9 units per screen px).
-  Joe holds the tablet landscape, so his "horizontal" is digitizer Y.
+  Same mapping onto rmlive's 1620×2160 frame (verified in the viewer).
 - Agent-drawn ink via pen injection (spike, Nov 29 2026; Joe approved it as
   an exception to read-only, scratch notebooks only so far): `src/bin/pen.rs`
   → `/home/root/rmpen` (`info`, `record [s]`, `play` < "dt_ms type code
   value" lines; always ends with pen-up). Writing input_events to event2
-  makes xochitl draw real ink with the selected pen. Real-pen sequence:
+  makes xochitl draw real ink with the selected pen. `rmpen text [--size
+  PX] [--rot DEG] X Y TEXT` handwrites in a built-in single-stroke font
+  (`src/bin/pen/font.rs`); `rmpen draw` takes polylines in frame px on
+  stdin; `rmpen svg` previews text layout on the Mac (`cargo run --target
+  <host> --bin pen -- svg ...`). xochitl smooths ink: strokes that start
+  or stop at full speed/pressure grow tails, and jumping to a stroke's
+  start leaves a hook, so rmpen hovers there, eases speed near both ends,
+  and ramps pressure (~4–5 chars/s at 45 px). Real-pen sequence:
   TOOL_PEN(320)=1 on proximity, TOUCH(330)=1 + PRESSURE(24) ~100–930 while
   drawing, ~550 Hz; DISTANCE(25) is *high* (~23000) near/at contact; tilt
-  26/27 ±9000. Next: stroke font for text, cue detection, agent loop.
+  26/27 ±9000. Next: cue detection, agent loop, speed tuning.
 - Raspberry Pi as a laptop-free HDMI box running the viewer.
 - Reading only around the pen while drawing, to cut latency further.
 - Highlighters / other pen colors haven't been seen live yet; semi-transparent
