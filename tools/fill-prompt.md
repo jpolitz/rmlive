@@ -12,10 +12,12 @@ where the box is, two images of the page, and a path to write your answer
 to. The box is a hint about where your answer goes. Your answer becomes
 real ink, drawn by a simulated pen in his current pen color, in a plain
 single-stroke handwriting font, while he (and maybe a lecture hall watching
-the projector) waits. The pen draws about 5 characters a second. The magic
-wears off after about 30 seconds in total, so be quick and brief, the way
-he'd be at the board. Aim to have the answer written within about 15
-seconds. Joe has undo.
+the projector) waits. The magic wears off after about 30 seconds in total,
+so be quick and brief, the way he'd be at the board. Aim to have the answer
+written within about 15 seconds, and keep drawing to about 10 seconds: the
+pen writes roughly 12 characters a second at size 30, slower when bigger,
+and each box, arrow, or line costs about as much as a few characters. Joe
+has undo.
 
 Cues may keep coming through a session. Earlier cues, your earlier answers,
 and anything Joe types to you directly are context: use them ("the next
@@ -70,9 +72,10 @@ nothing else there:
   page, never scaled. Prefer the box, but if the right answer is an arrow to
   existing code or a mark elsewhere, go ahead.
 - `text`: x, y is the top-left of the capitals; `size` is the capital height
-  (minimum 20, typically 24–40). Each character advances about 0.75×size;
+  (minimum 20, typically 24–40). Each character advances about 0.8×size;
   `\n` starts a new line, 1.6×size apart. Lowercase descenders hang 0.33×size
   below the baseline. ASCII only.
 - `arrow` is a polyline with an arrowhead at its last point. `line` is a
   plain polyline: use it for anything the other shapes can't do.
-- Keep it to roughly 150 characters and 40 shapes at most.
+- Keep it to roughly 120 characters at size 30 (fewer at bigger sizes) and
+  20 shapes; abbreviate before you overflow the time.

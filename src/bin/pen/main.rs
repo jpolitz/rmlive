@@ -10,6 +10,7 @@
 //!   pen draw                    stdin strokes, one per line: "x,y x,y ..." in screen px
 //!   pen text [opts] X Y TEXT    handwrite TEXT, cap top-left at screen px (X, Y)
 //!   pen svg  [opts] X Y TEXT    same layout as an SVG of the screen, on stdout (no device)
+//!   pen estimate                stdin strokes as for `draw`: seconds drawing would take (no device)
 //!   pen layout [opts] X Y TEXT  same layout as `draw` input lines, on stdout (no device)
 //!
 //! text/svg options: --size PX (cap height, default 40), --rot 0|90|180|270
@@ -47,16 +48,45 @@ const SCREEN_W: f32 = 1620.0;
 const SCREEN_H: f32 = 2160.0;
 /// Pen samples: one every 2 ms, at most this many digitizer units apart
 /// (the real pen runs ~550 Hz and moves ~10 units/sample when writing).
+/// Defaults tuned Nov 2026 by drawing the same line at several speeds:
+/// these drew ~2.7x faster than step 18 / settle 5 / ease 120 at min 0.15,
+/// with no visible loss.
 const SAMPLE_MS: f64 = 2.0;
-const MAX_STEP: f32 = 18.0;
+const MAX_STEP: f32 = 30.0; // default; see Tuning
 const PRESSURE: i32 = 800;
 /// In the air between strokes: faster, then hold still a few samples.
-const HOVER_STEP: f32 = 60.0;
-const SETTLE_SAMPLES: usize = 5;
+const HOVER_STEP: f32 = 200.0;
+const SETTLE_SAMPLES: usize = 2;
 /// Ink: slow down within this many units of either end; pressure ramps
 /// over this many samples.
-const EASE_LEN: f32 = 120.0;
+const EASE_LEN: f32 = 70.0;
 const PRESSURE_RAMP: usize = 8;
+
+/// Speed knobs, overridable by env for tuning on the tablet without a
+/// rebuild: RMPEN_STEP, RMPEN_HOVER_STEP, RMPEN_SETTLE, RMPEN_EASE_LEN,
+/// RMPEN_EASE_MIN (slowest speed near ends/corners, fraction of full).
+#[derive(Clone, Copy)]
+struct Tuning {
+    step: f32,
+    hover_step: f32,
+    settle: usize,
+    ease_len: f32,
+    ease_min: f32,
+}
+
+fn tuning() -> Tuning {
+    static T: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        Tuning {
+            step: env("RMPEN_STEP", MAX_STEP),
+            hover_step: env("RMPEN_HOVER_STEP", HOVER_STEP),
+            settle: env("RMPEN_SETTLE", SETTLE_SAMPLES as f32) as usize,
+            ease_len: env("RMPEN_EASE_LEN", EASE_LEN),
+            ease_min: env("RMPEN_EASE_MIN", 0.4),
+        }
+    })
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -74,6 +104,7 @@ fn main() {
         Some("play") => with_pen(|pen| play_lines(pen)),
         Some("draw") => read_strokes().and_then(|s| with_pen(|pen| pen.strokes(&s))),
         Some("text") => text_strokes(&args[1..]).and_then(|s| with_pen(|pen| pen.strokes(&s))),
+        Some("estimate") => read_strokes().map(|s| println!("{:.1} s", estimate(&s))),
         Some("svg") => text_strokes(&args[1..]).map(|s| print!("{}", svg(&s))),
         Some("layout") => text_strokes(&args[1..]).map(|s| {
             for st in s {
@@ -221,13 +252,13 @@ impl Pen {
             // Hover to the start like a hand would. Jumping there makes
             // xochitl begin the stroke with a tail from the old position.
             let from = hover.unwrap_or(pts[0]);
-            let n = ((pts[0].0 - from.0).abs().max((pts[0].1 - from.1).abs()) / HOVER_STEP).ceil() as usize;
+            let n = ((pts[0].0 - from.0).abs().max((pts[0].1 - from.1).abs()) / tuning().hover_step).ceil() as usize;
             for i in 1..=n {
                 let t = i as f32 / n as f32;
                 pause(SAMPLE_MS);
                 self.at((from.0 + (pts[0].0 - from.0) * t, from.1 + (pts[0].1 - from.1) * t))?;
             }
-            for _ in 0..SETTLE_SAMPLES {
+            for _ in 0..tuning().settle {
                 pause(SAMPLE_MS);
                 self.at(pts[0])?;
             }
@@ -249,7 +280,7 @@ impl Pen {
             self.emit(EV_ABS, ABS_DISTANCE, 20000)?;
             self.syn()?;
             hover = Some(last);
-            for _ in 0..SETTLE_SAMPLES {
+            for _ in 0..tuning().settle {
                 pause(SAMPLE_MS);
                 self.at(last)?;
             }
@@ -277,11 +308,12 @@ fn ink_samples(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
             corners.push(at);
         }
     }
-    let mut out = vec![pts[0]; SETTLE_SAMPLES];
+    let tu = tuning();
+    let mut out = vec![pts[0]; tu.settle];
     let (mut s, mut i, mut base) = (0.0f32, 0usize, 0.0f32); // arc length, segment, length before it
     while s < total {
         let edge = corners.iter().fold(s.min(total - s), |m, &c| m.min((s - c).abs()));
-        s = (s + MAX_STEP * (edge / EASE_LEN).clamp(0.15, 1.0)).min(total);
+        s = (s + tu.step * (edge / tu.ease_len).clamp(tu.ease_min, 1.0)).min(total);
         while i + 1 < pts.len() - 1 && base + seg(pts[i], pts[i + 1]) < s {
             base += seg(pts[i], pts[i + 1]);
             i += 1;
@@ -291,8 +323,26 @@ fn ink_samples(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
         out.push((pts[i].0 + (pts[i + 1].0 - pts[i].0) * t, pts[i].1 + (pts[i + 1].1 - pts[i].1) * t));
     }
     let end = *out.last().unwrap();
-    out.extend(std::iter::repeat_n(end, SETTLE_SAMPLES));
+    out.extend(std::iter::repeat_n(end, tu.settle));
     out
+}
+
+/// Seconds `strokes` would take to draw (screen px; default digitizer ranges).
+/// Counts samples only: sleeps on the tablet run a little long.
+fn estimate(strokes: &[Stroke]) -> f64 {
+    let tu = tuning();
+    let k = (11180.0 / SCREEN_W, 15340.0 / SCREEN_H);
+    let mut samples = 0usize;
+    let mut hover: Option<(f32, f32)> = None;
+    for s in strokes.iter().filter(|s| !s.is_empty()) {
+        let pts: Vec<(f32, f32)> = s.iter().map(|&(x, y)| (x * k.0, y * k.1)).collect();
+        if let Some(h) = hover {
+            samples += ((pts[0].0 - h.0).abs().max((pts[0].1 - h.1).abs()) / tu.hover_step).ceil() as usize;
+        }
+        samples += 2 * tu.settle + ink_samples(&pts).len();
+        hover = pts.last().copied();
+    }
+    samples as f64 * SAMPLE_MS / 1000.0
 }
 
 /// Open the device, run `f`, and lift the pen however `f` ends.

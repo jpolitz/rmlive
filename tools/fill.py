@@ -341,6 +341,8 @@ def handle(cue):
 
     status(cid, "drawing", answer.get("say", ""))
     data = "\n".join(" ".join(f"{x:.1f},{y:.1f}" for x, y in s) for s in strokes) + "\n"
+    est = subprocess.run([PEN_HOST, "estimate"], input=data, capture_output=True, text=True).stdout.strip()
+    log(f"cue {cid}: drawing {len(strokes)} strokes, estimated {est}")
     r = subprocess.run(["ssh", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", rmdocs.HOST,
                         f"{PEN_TABLET} draw"], input=data, text=True, capture_output=True)
     if r.returncode == 3:

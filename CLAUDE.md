@@ -114,7 +114,8 @@ byte-wise memcmp, then memory bandwidth). Budget: the streamer is capped at
   <host> --bin pen -- svg ...`). xochitl smooths ink: strokes that start
   or stop at full speed/pressure grow tails, and jumping to a stroke's
   start leaves a hook, so rmpen hovers there, eases speed near both ends,
-  and ramps pressure (~4–5 chars/s at 45 px). Real-pen sequence:
+  and ramps pressure. Speed defaults retuned Nov 2026 (~12 chars/s at 30 px;
+  `rmpen estimate`, RMPEN_* env knobs). Real-pen sequence:
   TOOL_PEN(320)=1 on proximity, TOUCH(330)=1 + PRESSURE(24) ~100–930 while
   drawing, ~550 Hz; DISTANCE(25) is *high* (~23000) near/at contact; tilt
   26/27 ±9000. rmpen also slows at sharp corners (else rects skew) and
