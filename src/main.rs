@@ -30,8 +30,11 @@ const STRIDE: usize = 1632; // pixels per row in memory
 const VIS_W: usize = 1620; // visible pixels per row
 const H: usize = 2160;
 const FRAME_BYTES: usize = STRIDE * H * 4;
-// glibc chunk size (incl. 16-byte header) of the frame allocation
-const CHUNK_SIZE: u64 = 0xD7_3000;
+// glibc chunk size of the frame allocation: the frame plus the 16-byte
+// header, page-rounded. fw 3.23 had 0xD7_3000, fw 3.29 has 0xD7_2FF0, so
+// accept anything from header+frame up to one extra page.
+const CHUNK_MIN: u64 = FRAME_BYTES as u64 + 16;
+const CHUNK_MAX: u64 = CHUNK_MIN + PAGE;
 const PAGE: u64 = 4096;
 const TILE: usize = 64;
 const BAND: usize = 16; // rows read+hashed per syscall; small enough to stay in cache
@@ -174,11 +177,11 @@ fn find_frames(pid: u32, mem: &File) -> io::Result<Vec<u64>> {
         }
         let Some((a, b)) = range.split_once('-') else { continue };
         let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else { continue };
-        if end - start < CHUNK_SIZE {
+        if end - start < CHUNK_MIN {
             continue;
         }
         let mut addr = start;
-        while addr + CHUNK_SIZE <= end {
+        while addr + CHUNK_MIN <= end {
             if is_color_frame(mem, addr) {
                 found.push(addr + 16);
             }
@@ -196,7 +199,7 @@ fn is_color_frame(mem: &File, chunk: u64) -> bool {
         return false;
     }
     let size = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    if size & !7 != CHUNK_SIZE {
+    if !(CHUNK_MIN..=CHUNK_MAX).contains(&(size & !7)) {
         return false;
     }
     let mut px = [0u8; 256];

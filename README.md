@@ -143,7 +143,8 @@ malloc'd BGRA buffer (byte order B,G,R,A; native-endian ARGB on the
 little-endian ARM — an RGBA reading swaps red and blue, leaves
 green/black unchanged): 1632-pixel rows (1620 visible + 12 padding), 2160
 rows, upright, full color. It sits on a page boundary with a 16-byte glibc
-chunk header whose size field is `0xD73000 | flags`. A second, same-sized
+chunk header whose size field is frame + header, page-rounded, give or take
+(`0xD73000` on fw 3.23, `0xD72FF0` on 3.29). On 3.23 a second, same-sized
 allocation holds the gray e-ink buffer (1 level byte + 3 unused per pixel,
 17 gray levels, rotated); the alpha byte tells them apart (255 in the color
 frame, 0 in the gray one). `find_frames` scans xochitl's rw mappings for
@@ -204,7 +205,10 @@ accept viewer timings at `POST /clientstats` (→ `/tmp/rmlive-client.jsonl`).
 - **"0 color frame(s)" in the log:** a firmware update probably changed the
   buffer's size or layout. The recipe that found it: dump xochitl's large
   anonymous rw mappings via `/proc/<pid>/maps` + `dd` on `/proc/<pid>/mem`,
-  then look for 4-byte-per-pixel data with a 1632-pixel stride.
+  then look for 4-byte-per-pixel data with a 1632-pixel stride. First try
+  `src/bin/scan.rs` (`cargo build --release --bin scan`, copy to the
+  tablet, run): it lists every frame-sized glibc chunk in xochitl with its
+  size and alpha; that's how the fw 3.29 size change was found.
 
 ## Layout
 

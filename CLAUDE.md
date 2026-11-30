@@ -57,6 +57,11 @@ it brief and let Joe drive.
   `original`), `<id>.pdf`, `<id>/<page-id>.rm` ink, `<id>.thumbnails/`.
   Folders are `CollectionType` documents; tags live in `.content` `tags`.
   No cloud sync is configured on this tablet.
+- fw 3.29.1.0 (Nov 2026) shrank the frame chunk's size field by 16 bytes
+  (0xD73000 → 0xD72FF0); `is_color_frame` now accepts a size range. If a
+  firmware update gives "0 color frame(s)" again, `src/bin/scan.rs`
+  (→ `/home/root/rmscan`, read-only) lists frame-sized chunks at any
+  16-byte offset, with alpha stats.
 - Root filesystem is ~89% full; binaries and files go in `/home/root`.
 - USB web interface: `xochitl.conf` can say `WebInterfaceEnabled=true`
   while nothing listens on port 80 (seen Oct 2026, fw 3.23). Toggling the
@@ -90,8 +95,18 @@ byte-wise memcmp, then memory bandwidth). Budget: the streamer is capped at
 
 ## Ideas not done yet
 
-- Pen hover dot: `/dev/input/event2` reports position while hovering; needs
-  digitizer→screen coordinate mapping (axes and rotation unknown).
+- Pen hover dot: `/dev/input/event2` reports position while hovering.
+  Mapping (measured Nov 2026): ABS_X 0–11180 → portrait page x, ABS_Y
+  0–15340 → page y, origin top-left, linear (~6.9 units per screen px).
+  Joe holds the tablet landscape, so his "horizontal" is digitizer Y.
+- Agent-drawn ink via pen injection (spike, Nov 29 2026; Joe approved it as
+  an exception to read-only, scratch notebooks only so far): `src/bin/pen.rs`
+  → `/home/root/rmpen` (`info`, `record [s]`, `play` < "dt_ms type code
+  value" lines; always ends with pen-up). Writing input_events to event2
+  makes xochitl draw real ink with the selected pen. Real-pen sequence:
+  TOOL_PEN(320)=1 on proximity, TOUCH(330)=1 + PRESSURE(24) ~100–930 while
+  drawing, ~550 Hz; DISTANCE(25) is *high* (~23000) near/at contact; tilt
+  26/27 ±9000. Next: stroke font for text, cue detection, agent loop.
 - Raspberry Pi as a laptop-free HDMI box running the viewer.
 - Reading only around the pen while drawing, to cut latency further.
 - Highlighters / other pen colors haven't been seen live yet; semi-transparent
