@@ -82,8 +82,50 @@ def frame():
     return bytearray(r.stdout)
 
 
-def region(rgb, x, y, w, h):
-    return b"".join(rgb[((y + r) * W + x) * 3:((y + r) * W + x + w) * 3] for r in range(h))
+def region(rgb, x, y, w, h, iw=W):
+    return b"".join(rgb[((y + r) * iw + x) * 3:((y + r) * iw + x + w) * 3] for r in range(h))
+
+
+# ---------- Joe's view ----------
+# The viewer can turn the page (clockwise, in degrees) to match how Joe holds
+# the tablet; the cue says by how much. Claude sees and answers in that view,
+# so its text comes out upright for Joe; we map back to the frame to draw.
+
+def view_size(rot):
+    return (H, W) if rot in (90, 270) else (W, H)
+
+
+def to_view(x, y, rot):
+    return {90: (H - y, x), 180: (W - x, H - y), 270: (y, W - x)}.get(rot, (x, y))
+
+
+def from_view(u, v, rot):
+    return {90: (v, H - u), 180: (W - u, H - v), 270: (W - v, u)}.get(rot, (u, v))
+
+
+def view_box(box, rot):
+    bx, by, bw, bh = box
+    pts = [to_view(x, y, rot) for x in (bx, bx + bw) for y in (by, by + bh)]
+    us, vs = [p[0] for p in pts], [p[1] for p in pts]
+    return [min(us), min(vs), max(us) - min(us), max(vs) - min(vs)]
+
+
+def rotate(rgb, rot):
+    """The frame turned clockwise by rot, as Joe sees it."""
+    if rot == 180:
+        rev, out = rgb[::-1], bytearray(len(rgb))
+        out[0::3], out[1::3], out[2::3] = rev[2::3], rev[1::3], rev[0::3]
+        return out
+    if rot not in (90, 270):
+        return rgb
+    out, row = bytearray(len(rgb)), bytearray(H * 3)
+    for v in range(W):  # each view row is a frame column
+        x = v if rot == 90 else W - 1 - v
+        step = -1 if rot == 90 else 1
+        for c in range(3):
+            row[c::3] = rgb[x * 3 + c::W * 3][::step]
+        out[v * H * 3:(v + 1) * H * 3] = row
+    return out
 
 
 def changed(a, b):
@@ -121,6 +163,21 @@ def settled_frame(box, limit=4.0):
         time.sleep(0.25)
 
 
+def toast(rgb):
+    """xochitl's black toast bar along an edge, e.g. "Copied to clipboard. Tap
+    any page with Marker to paste." While that one is up, every injected
+    pen-down pastes the clipboard, so we don't draw."""
+    dark = lambda x, y: sum(rgb[(y * W + x) * 3:(y * W + x) * 3 + 3]) < 120
+    def band(pts):
+        pts = list(pts)
+        return sum(dark(x, y) for x, y in pts) / len(pts) > 0.6
+    for d in (20, 40):
+        if (band((d, y) for y in range(0, H, 8)) or band((W - 1 - d, y) for y in range(0, H, 8))
+                or band((x, d) for x in range(0, W, 8)) or band((x, H - 1 - d) for x in range(0, W, 8))):
+            return True
+    return False
+
+
 def inset(box, k=0.12):
     """The box's interior: what Joe would write in. The edges are where the
     eraser went."""
@@ -129,15 +186,15 @@ def inset(box, k=0.12):
     return bx + dx, by + dy, max(bw - 2 * dx, 1), max(bh - 2 * dy, 1)
 
 
-def outline(rgb, x, y, w, h, t=4):
+def outline(rgb, x, y, w, h, iw, ih, t=4):
     """Purple rectangle just outside (x, y, w, h), in place."""
-    x0, y0, x1, y1 = max(x - t, 0), max(y - t, 0), min(x + w + t, W), min(y + h + t, H)
+    x0, y0, x1, y1 = max(x - t, 0), max(y - t, 0), min(x + w + t, iw), min(y + h + t, ih)
     for r in range(y0, y1):
         if r < y or r >= y + h:
-            rgb[(r * W + x0) * 3:(r * W + x1) * 3] = PURPLE * (x1 - x0)
+            rgb[(r * iw + x0) * 3:(r * iw + x1) * 3] = PURPLE * (x1 - x0)
         else:
             for c0, c1 in ((x0, max(x, x0)), (min(x + w, x1), x1)):
-                rgb[(r * W + c0) * 3:(r * W + c1) * 3] = PURPLE * (c1 - c0)
+                rgb[(r * iw + c0) * 3:(r * iw + c1) * 3] = PURPLE * (c1 - c0)
 
 
 def png(path, rgb, w, h):
@@ -168,9 +225,10 @@ def claude_args():
     return a + (["--model", MODEL] if MODEL else [])
 
 
-def cue_message(cid, doc, box, page_png, zoom_png, zoom_origin, answer):
+def cue_message(cid, doc, box, size, page_png, zoom_png, zoom_origin, answer):
     bx, by, bw, bh = box
     return (f"Cue {cid} ({time.strftime('%H:%M')}): Joe swept a box. Document: {doc}. "
+            f"Page {size[0]}x{size[1]} px as Joe sees it. "
             f"Box at page px x={bx}, y={by}, {bw}x{bh}. Page image: {page_png} . "
             f"Zoom image: {zoom_png} (its top-left is page px {zoom_origin}). "
             f"Write your answer JSON to {answer} .")
@@ -277,8 +335,10 @@ def item_strokes(it):
     return arrow(pts) if t == "arrow" else [pts]
 
 
-def layout(answer, box):
+def layout(answer, box, rot):
+    """Strokes in frame px. box and the answer are in Joe's view (turned by rot)."""
     bx, by, bw, bh = box
+    vw, vh = view_size(rot)
     local, page = [], []
     for it in answer["items"]:
         try:
@@ -292,7 +352,7 @@ def layout(answer, box):
         ext_w, ext_h = max(xs) - ox, max(ys) - oy
         k = min(1.0, bw / max(ext_w, 1), bh / max(ext_h, 1))
         local = [[(bx + (x - ox) * k, by + (y - oy) * k) for x, y in s] for s in local]
-    clamp = lambda s: [(min(max(x, 0), W - 1), min(max(y, 0), H - 1)) for x, y in s]
+    clamp = lambda s: [from_view(min(max(x, 0), vw - 1), min(max(y, 0), vh - 1), rot) for x, y in s]
     return [clamp(s) for s in local + page if len(s) >= 2]
 
 
@@ -316,28 +376,35 @@ def handle(cue):
     log(f"cue {cid}: page settled after {time.time() - t0:.1f}s")
     inner = inset(box)
     before = region(rgb, *inner)
-    m = max(150, bw // 2, bh // 2)
-    zx, zy = max(bx - m, 0), max(by - m, 0)
-    zw, zh = min(bx + bw + m, W) - zx, min(by + bh + m, H) - zy
-    outline(rgb, bx, by, bw, bh)
+    rot = int(cue.get("rot", 0))
+    img, (vw, vh), vbox = rotate(rgb, rot), view_size(rot), view_box(box, rot)
+    vx, vy, vbw, vbh = vbox
+    m = max(150, vbw // 2, vbh // 2)
+    zx, zy = max(vx - m, 0), max(vy - m, 0)
+    zw, zh = min(vx + vbw + m, vw) - zx, min(vy + vbh + m, vh) - zy
+    outline(img, vx, vy, vbw, vbh, vw, vh)
     page_png, zoom_png = os.path.join(cue_dir, "page.png"), os.path.join(cue_dir, "zoom.png")
-    png(page_png, rgb, W, H)
-    png(zoom_png, region(rgb, zx, zy, zw, zh), zw, zh)
+    png(page_png, img, vw, vh)
+    png(zoom_png, region(img, zx, zy, zw, zh, vw), zw, zh)
     th.join()
-    log(f"cue {cid}: box {box} in {doc['path']}")
+    log(f"cue {cid}: box {box} (view {vbox}, turned {rot}) in {doc['path']}")
 
     answer_path = os.path.join(cue_dir, "answer.json")
-    msg = cue_message(cid, doc["path"], box, page_png, zoom_png, f"({zx}, {zy})", answer_path)
+    msg = cue_message(cid, doc["path"], vbox, (vw, vh), page_png, zoom_png, f"({zx}, {zy})", answer_path)
     answer, err = ASK(msg, answer_path, cue_dir)
     if answer is None:
         log(f"cue {cid}: {err}; IDK")
         answer = {"say": err, "items": [{"t": "text", "x": 10, "y": 10, "size": 32, "s": "IDK, Joe"}]}
     log(f"cue {cid}: answer after {time.time() - t0:.1f}s: {json.dumps(answer)[:300]}")
 
-    strokes = layout(answer, box)
-    if changed(before, region(frame(), *inner)) > CHANGED_FRACTION:
+    strokes = layout(answer, vbox, rot)
+    now = frame()
+    if changed(before, region(now, *inner)) > CHANGED_FRACTION:
         log(f"cue {cid}: box area changed; not drawing")
         return status(cid, "error", "page changed, didn't draw")
+    if toast(now):
+        log(f"cue {cid}: toast bar up (clipboard armed?); not drawing")
+        return status(cid, "error", "clear the clipboard first")
 
     status(cid, "drawing", answer.get("say", ""))
     data = "\n".join(" ".join(f"{x:.1f},{y:.1f}" for x, y in s) for s in strokes) + "\n"

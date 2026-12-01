@@ -142,7 +142,10 @@ on the app's first launch, and again after a rebuild.
 Sweep a closed box with the eraser end of the pen (over blank space: the
 eraser still erases what it crosses). The streamer spots it on the pen's
 input device and sends a cue on `GET /events`; the viewer outlines the box
-with a "Claude is thinking" label (never ink).
+with a little spinner inside it (never ink). The cue carries the viewer's
+rotation (`POST /view`, sent by the page on connect and on change): Claude
+sees the page turned the way Joe does and answers in that view, and fill.py
+maps the strokes back, so text comes out upright for him.
 
 `./run fill` runs Claude Code in the terminal, one session for the whole
 run, with `tools/fill-prompt.md` as its appended system prompt. You can
@@ -155,7 +158,9 @@ session, and waits for Claude to write `answer.json`. It lays the JSON out
 (text in rmpen's single-stroke font, rects, ellipses, arrows, raw
 polylines; box-local and shrunk to fit, or page px anywhere), skips drawing
 if the box interior changed, and draws with `rmpen draw` as real ink in the
-selected pen. Progress goes to the viewer via `POST /status`. No answer in
+selected pen (whatever tool is active: with a copied selection armed, each
+pen-down pastes it, so it also skips drawing while xochitl's black toast bar
+is up). Progress goes to the viewer via `POST /status`. No answer in
 22 s: Esc to Claude, and "IDK, Joe" in ink. Bringing the real pen near the
 screen stops the drawing. Exiting Claude (Ctrl-C twice) ends it; the fill
 log is `fill.log` in the working directory.

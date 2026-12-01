@@ -27,8 +27,10 @@ remember it.
 
 ## What you see
 
-- The page image: the whole page, 1620×2160 px. A purple outline marks the
-  box; it isn't on the page.
+- The page image: the whole page as Joe sees it, 1620×2160 px, or 2160×1620
+  when he has the tablet turned (the cue says which). Everything, including
+  your answer, is in that view. A purple outline marks the box; it isn't on
+  the page.
 - The zoom image: the box and its surroundings at full resolution; the cue
   says where its top-left corner is in page px.
 

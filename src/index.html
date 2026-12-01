@@ -276,7 +276,7 @@ function syncPanel() {
   renderInks();
 }
 $('bg').oninput = e => { S.bg = e.target.value; save(); recolorAll(); };
-$('rot').onchange = e => { S.rot = +e.target.value; save(); schedule(); };
+$('rot').onchange = e => { S.rot = +e.target.value; save(); schedule(); postView(); };
 ['cl', 'cr', 'ct', 'cb'].forEach((id, i) => $(id).oninput = e => { S.crop[i] = Math.max(0, +e.target.value || 0); save(); schedule(); });
 $('detect').onclick = () => detectInks(true);
 
@@ -332,8 +332,18 @@ addEventListener('keydown', e => {
 // posts its progress to /status, relayed here. Shown only in the viewer,
 // never as ink.
 const CLAUDE = '#7c5cff';
-const CUE_TEXT = { waiting: 'Claude…', thinking: 'Claude is thinking', drawing: 'Claude is drawing…',
-                   done: 'Done', noagent: 'No Claude agent running' };
+// A small looping animation per state, drawn inside the box's top-left corner.
+const CUE_FRAMES = {
+  waiting: ['|', '/', '-', '\\'],
+  thinking: ['(●    )', '( ●   )', '(  ●  )', '(   ● )', '(    ●)', '(   ● )', '(  ●  )', '( ●   )'],
+  drawing: ['✎', '✎~', '✎~~', '✎~~~', '✎~~~~'],
+  done: ['✓'],
+  noagent: ['no agent running'],
+  error: ['✗'],
+};
+const CUE_FPS = { waiting: 8, thinking: 10, drawing: 6 };
+// Tell the streamer how the page is turned; it sends that with each cue.
+const postView = () => fetch('/view', { method: 'POST', body: String(S.rot) }).catch(() => {});
 const CUE_LIFE = { waiting: 6000, done: 1500, noagent: 4000, error: 8000 };  // then fade/advance
 let cue = null, cueTimer = null;
 function cueTick() {
@@ -350,6 +360,7 @@ function cueTick() {
 }
 function connectEvents() {
   const es = new EventSource('/events');
+  es.onopen = postView;  // also after a streamer restart, which forgets it
   es.onmessage = e => {
     let m; try { m = JSON.parse(e.data); } catch { return; }
     if (m.k === 'cue') cue = { id: m.id, box: m.box, state: 'waiting', text: '', since: performance.now() };
@@ -376,18 +387,18 @@ function drawCue(cw, ch, cl, ct, sw, sh) {
   vctx.strokeStyle = CLAUDE; vctx.lineWidth = 3 * u;
   vctx.setLineDash([14 * u, 9 * u]); vctx.lineDashOffset = -now / 25;
   vctx.beginPath(); vctx.roundRect(x0, y0, x1 - x0, y1 - y0, 10 * u); vctx.stroke();
-  let label = cue.state === 'error' ? 'Claude: ' + (cue.text || 'something went wrong') : CUE_TEXT[cue.state] || cue.state;
-  if (cue.state === 'thinking') label += '.'.repeat(1 + Math.floor(now / 400) % 3);
-  else if (cue.text && cue.state !== 'error') label += ' · ' + cue.text;
-  const fs = 15 * u, pad = 7 * u;
-  vctx.font = `600 ${fs}px -apple-system, system-ui, sans-serif`;
-  const tw = vctx.measureText(cue.state === 'thinking' ? CUE_TEXT.thinking + '...' : label).width;
-  const lh = fs + 2 * pad, ly = y0 - lh - 6 * u >= 0 ? y0 - lh - 6 * u : y0 + 6 * u;
+  const frames = CUE_FRAMES[cue.state] || [cue.state];
+  let label = frames[Math.floor(now / 1000 * (CUE_FPS[cue.state] || 1)) % frames.length];
+  if (cue.text) label += '  ' + cue.text;
+  const fs = 15 * u, pad = 6 * u, inset = 6 * u;
   vctx.setLineDash([]);
+  vctx.beginPath(); vctx.rect(x0, y0, x1 - x0, y1 - y0); vctx.clip();  // never spill onto the page
+  vctx.font = `600 ${fs}px ui-monospace, Menlo, monospace`;
+  const tw = vctx.measureText(label).width, lh = fs + 2 * pad;
   vctx.fillStyle = CLAUDE;
-  vctx.beginPath(); vctx.roundRect(x0, ly, tw + 2 * pad, lh, lh / 2); vctx.fill();
+  vctx.beginPath(); vctx.roundRect(x0 + inset, y0 + inset, tw + 2 * pad, lh, lh / 2); vctx.fill();
   vctx.fillStyle = '#fff'; vctx.textBaseline = 'middle';
-  vctx.fillText(label, x0 + pad, ly + lh / 2);
+  vctx.fillText(label, x0 + inset + pad, y0 + inset + lh / 2);
   vctx.restore();
 }
 

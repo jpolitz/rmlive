@@ -95,6 +95,9 @@ fn us(d: Duration) -> u128 {
 /// Pen events since the last tick, and whether the pen is touching.
 static PEN_EVENTS: AtomicU32 = AtomicU32::new(0);
 static PEN_DOWN: AtomicBool = AtomicBool::new(false);
+/// The viewer's rotation (0/90/180/270, clockwise), set via POST /view and sent
+/// with each cue, so the agent sees and writes the page the way Joe does.
+static VIEW_ROT: AtomicU32 = AtomicU32::new(0);
 
 /// Watch the marker digitizer (no grab, so xochitl still gets everything):
 /// pen-down timing for profiling, and eraser-box cues for the agent.
@@ -141,8 +144,9 @@ fn pen_loop() {
                         cues += 1;
                         eprintln!("cue {cues}: eraser box {bx},{by} {bw}x{bh}");
                         publish(format!(
-                            "{{\"k\":\"cue\",\"id\":{cues},\"ms\":{},\"box\":[{bx},{by},{bw},{bh}]}}",
-                            now_ms()
+                            "{{\"k\":\"cue\",\"id\":{cues},\"ms\":{},\"box\":[{bx},{by},{bw},{bh}],\"rot\":{}}}",
+                            now_ms(),
+                            VIEW_ROT.load(Ordering::Relaxed)
                         ));
                     }
                 }
@@ -740,6 +744,18 @@ fn handle(stream: TcpStream, hub: Arc<Mutex<Hub>>) -> io::Result<()> {
             match String::from_utf8(body) {
                 Ok(b) if b.trim().starts_with('{') && !b.trim().contains('\n') => {
                     publish(format!("{{\"k\":\"status\",\"body\":{}}}", b.trim()));
+                    out.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                }
+                _ => out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            }
+        }
+        // The viewer's rotation in degrees clockwise, as a plain number.
+        ("POST", "/view") => {
+            let mut body = vec![0u8; content_length.min(16)];
+            reader.read_exact(&mut body)?;
+            match String::from_utf8_lossy(&body).trim().parse::<u32>() {
+                Ok(r @ (0 | 90 | 180 | 270)) => {
+                    VIEW_ROT.store(r, Ordering::Relaxed);
                     out.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 }
                 _ => out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
